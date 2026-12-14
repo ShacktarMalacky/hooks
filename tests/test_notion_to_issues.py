@@ -78,6 +78,12 @@ class PropertyTests(unittest.TestCase):
             "u",
         )
 
+    def test_status_property_must_exist_and_be_writable(self):
+        for prop in (None, {"type": "checkbox", "checkbox": False}):
+            with self.subTest(prop=prop):
+                with self.assertRaises(RuntimeError):
+                    n2i.set_property_status({"Estado": prop} if prop else {}, "Estado", "Hecho")
+
     def test_issue_number_from_url(self):
         self.assertEqual(
             n2i.issue_number_from_url("https://github.com/o/r/issues/42/"), 42
@@ -145,6 +151,18 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(code, 0)
         patch_body = patch_page.call_args[1]["body"]
         self.assertEqual(patch_body["properties"]["Estado"]["status"]["name"], "Hecho")
+
+    def test_url_issue_property_is_written_as_url(self):
+        row = make_row()
+        row["properties"]["Issue"] = {"type": "url", "url": None}
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(n2i, "find_database", return_value="db-1"), \
+                mock.patch.object(n2i, "query_database", return_value=[row]), \
+                mock.patch.object(n2i, "issue_exists_for_row", return_value=False), \
+                mock.patch.object(n2i, "create_issue", return_value={"html_url": "https://github.com/o/r/issues/9"}), \
+                mock.patch.object(n2i, "notion_request", return_value={}) as patch_page:
+            self.assertEqual(n2i.main(), 0)
+        self.assertEqual(patch_page.call_args.kwargs["body"]["properties"]["Issue"]["url"], "https://github.com/o/r/issues/9")
 
     def test_missing_token_exits_cleanly(self):
         with mock.patch.dict(os.environ, {"NOTION_TOKEN": ""}):
