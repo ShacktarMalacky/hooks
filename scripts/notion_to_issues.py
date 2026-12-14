@@ -141,6 +141,28 @@ def make_issue_payload(page, status_prop, title_prop):
     return title, "\n".join(lines)
 
 
+def ensure_labels(repo, token, labels):
+    existing = set()
+    page = 1
+    while True:
+        batch = http_json(
+            f"{GITHUB_API}/repos/{repo}/labels?per_page=100&page={page}", token=token
+        )
+        existing.update(label["name"] for label in batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    for label in labels:
+        if label in existing:
+            continue
+        http_json(
+            f"{GITHUB_API}/repos/{repo}/labels",
+            method="POST",
+            token=token,
+            body={"name": label},
+        )
+
+
 def create_issue(repo, token, title, body, labels):
     return http_json(
         f"{GITHUB_API}/repos/{repo}/issues",
@@ -155,12 +177,34 @@ def get_issue_state(repo, token, number):
     return result.get("state", "open")
 
 
-def issue_exists_for_row(repo, token, page_id):
+def find_issue_for_row(repo, token, page_id):
     import urllib.parse
 
     query = urllib.parse.quote(f'repo:{repo} is:issue "notion-row:{page_id}"')
     result = http_json(f"{GITHUB_API}/search/issues?q={query}&per_page=1", token=token)
-    return result.get("total_count", 0) > 0
+    items = result.get("items", [])
+    return items[0] if items else None
+
+
+def issue_exists_for_row(repo, token, page_id):
+    return find_issue_for_row(repo, token, page_id) is not None
+
+
+def notion_patch_for_issue(properties, status_prop, issue_prop, issue_url, status_triage):
+    patch = set_property_status(properties, status_prop, status_triage)
+    issue_property = properties.get(issue_prop)
+    if not issue_property or issue_property.get("type") not in ("rich_text", "url"):
+        raise RuntimeError(
+            f"La propiedad '{issue_prop}' no existe o no es de tipo rich_text/url; "
+            f"el issue ya existe ({issue_url}). Corrige la propiedad en Notion."
+        )
+    if issue_property.get("type") == "url":
+        patch["properties"][issue_prop] = {"url": issue_url}
+    else:
+        patch["properties"][issue_prop] = {
+            "rich_text": [{"text": {"content": issue_url}}]
+        }
+    return patch
 
 
 def issue_number_from_url(url):
@@ -221,27 +265,19 @@ def main():
         if status != status_new:
             continue
         title, body = make_issue_payload(page, status_prop, title_prop)
-        if issue_exists_for_row(repo, github_token, page_id):
-            print(f"  fila {page_id}: ya existe un issue, se omiten pasos de creacion")
-            continue
-        issue = create_issue(repo, github_token, title, body, labels)
-        issue_url_new = issue.get("html_url", "")
-        print(f"  fila {page_id}: issue creado -> {issue_url_new}")
-        created += 1
-        patch = set_property_status(properties, status_prop, status_triage)
-        issue_property = properties.get(issue_prop)
-        if not issue_property or issue_property.get("type") not in ("rich_text", "url"):
-            raise RuntimeError(
-                f"La propiedad '{issue_prop}' no existe o no es de tipo rich_text/url. "
-                f"El issue ya se creó: {issue_url_new}. Corrige Notion y registra ese enlace "
-                "en la fila antes de volver a ejecutar el flujo."
-            )
-        if issue_property.get("type") == "url":
-            patch["properties"][issue_prop] = {"url": issue_url_new}
+        existing_issue = find_issue_for_row(repo, github_token, page_id)
+        if existing_issue:
+            issue_url_new = existing_issue.get("html_url", "")
+            print(f"  fila {page_id}: issue #{existing_issue.get('number')} ya existe; se repara la fila")
         else:
-            patch["properties"][issue_prop] = {
-                "rich_text": [{"text": {"content": issue_url_new}}]
-            }
+            ensure_labels(repo, github_token, labels)
+            existing_issue = create_issue(repo, github_token, title, body, labels)
+            issue_url_new = existing_issue.get("html_url", "")
+            print(f"  fila {page_id}: issue creado -> {issue_url_new}")
+            created += 1
+        patch = notion_patch_for_issue(
+            properties, status_prop, issue_prop, issue_url_new, status_triage
+        )
         notion_request(f"pages/{page_id}", notion_token, method="PATCH", body=patch)
 
     print(f"Issues creados: {created}; filas actualizadas: {updated}")

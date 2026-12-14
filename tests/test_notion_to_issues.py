@@ -110,7 +110,9 @@ class MainFlowTests(unittest.TestCase):
             ), mock.patch.object(
                 n2i, "query_database", return_value=pages
             ), mock.patch.object(
-                n2i, "issue_exists_for_row", return_value=False
+                n2i, "find_issue_for_row", return_value=None
+            ), mock.patch.object(
+                n2i, "ensure_labels", return_value=None
             ), mock.patch.object(
                 n2i,
                 "create_issue",
@@ -158,11 +160,28 @@ class MainFlowTests(unittest.TestCase):
         with mock.patch.dict(os.environ, ENV), \
                 mock.patch.object(n2i, "find_database", return_value="db-1"), \
                 mock.patch.object(n2i, "query_database", return_value=[row]), \
-                mock.patch.object(n2i, "issue_exists_for_row", return_value=False), \
+                mock.patch.object(n2i, "find_issue_for_row", return_value=None), \
+                mock.patch.object(n2i, "ensure_labels", return_value=None), \
                 mock.patch.object(n2i, "create_issue", return_value={"html_url": "https://github.com/o/r/issues/9"}), \
                 mock.patch.object(n2i, "notion_request", return_value={}) as patch_page:
             self.assertEqual(n2i.main(), 0)
         self.assertEqual(patch_page.call_args.kwargs["body"]["properties"]["Issue"]["url"], "https://github.com/o/r/issues/9")
+
+
+    def test_repairs_row_when_marker_issue_exists_without_url(self):
+        row = make_row(status="Reportar", page_id="row-repair")
+        existing = {"number": 17, "html_url": "https://github.com/o/r/issues/17"}
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(n2i, "find_database", return_value="db-1"), \
+                mock.patch.object(n2i, "query_database", return_value=[row]), \
+                mock.patch.object(n2i, "find_issue_for_row", return_value=existing), \
+                mock.patch.object(n2i, "create_issue") as create, \
+                mock.patch.object(n2i, "notion_request", return_value={}) as patch_page:
+            self.assertEqual(n2i.main(), 0)
+        create.assert_not_called()
+        patch = patch_page.call_args.kwargs["body"]["properties"]
+        self.assertEqual(patch["Estado"]["status"]["name"], "En GitHub")
+        self.assertEqual(patch["Issue"]["rich_text"][0]["text"]["content"], existing["html_url"])
 
     def test_missing_token_exits_cleanly(self):
         with mock.patch.dict(os.environ, {"NOTION_TOKEN": ""}):

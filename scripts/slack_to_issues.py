@@ -70,6 +70,23 @@ def slack_get(method, token, **params):
     return result
 
 
+def slack_get_all(method, token, **params):
+    results = []
+    cursor = params.pop("cursor", None)
+    while True:
+        page_params = dict(params)
+        if cursor:
+            page_params["cursor"] = cursor
+        page = slack_get(method, token, **page_params)
+        results.extend(page.get("messages", []))
+        metadata = page.get("response_metadata") or {}
+        next_cursor = metadata.get("next_cursor")
+        has_more = page.get("has_more", bool(next_cursor))
+        if not has_more or not next_cursor:
+            return results
+        cursor = next_cursor
+
+
 def slack_post(token, channel, text, thread_ts=None):
     body = {"channel": channel, "text": text}
     if thread_ts:
@@ -162,10 +179,17 @@ def classify(text):
 
 
 def fetch_open_issues(repo, token):
-    return http_json(
-        f"{GITHUB_API}/repos/{repo}/issues?state=open&per_page=100&sort=updated",
-        token=token,
-    )
+    issues = []
+    page = 1
+    while True:
+        batch = http_json(
+            f"{GITHUB_API}/repos/{repo}/issues?state=open&per_page=100&sort=updated&page={page}",
+            token=token,
+        )
+        issues.extend(batch)
+        if len(batch) < 100:
+            return issues
+        page += 1
 
 
 def find_similar_issue(repo, token, text, threshold):
@@ -191,7 +215,8 @@ def find_similar_issue(repo, token, text, threshold):
 def issue_exists(repo, token, ts):
     query = urllib.parse.quote(f'repo:{repo} is:issue "slack-ts:{ts}"')
     result = http_json(f"{GITHUB_API}/search/issues?q={query}&per_page=1", token=token)
-    return result.get("total_count", 0) > 0
+    items = result.get("items", [])
+    return items[0] if items else None
 
 
 def create_issue(repo, token, title, body, labels):
@@ -213,11 +238,12 @@ def gh_add_comment(repo, token, number, body):
 
 
 def gh_set_issue_state(repo, token, number, state):
+    accepted_state = "closed" if state in ("close", "closed") else "open"
     return http_json(
         f"{GITHUB_API}/repos/{repo}/issues/{number}",
         method="PATCH",
         token=token,
-        body={"state": state},
+        body={"state": accepted_state},
     )
 
 
@@ -289,35 +315,44 @@ def manage_stale(repo, token, stale_days, close_days, now=None):
         body = issue.get("body") or ""
         if "slack-ts:" not in body and "notion-row:" not in body:
             continue
+        comments = []
+        page = 1
+        while True:
+            batch = http_json(
+                f"{GITHUB_API}/repos/{repo}/issues/{issue['number']}/comments?per_page=100&page={page}",
+                token=token,
+            )
+            comments.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        warn_date = find_warn_date(comments)
+        if warn_date is not None:
+            warning_at = warn_date.replace(tzinfo=timezone.utc)
+            if now >= warning_at + timedelta(days=close_days):
+                gh_set_issue_state(repo, token, issue["number"], "closed")
+                print(f"  issue #{issue['number']}: cerrado por inactividad")
+                changed = True
+            continue
         try:
             updated = datetime.fromisoformat(issue["updated_at"].replace("Z", "+00:00"))
         except (KeyError, ValueError):
             continue
         if now - updated < timedelta(days=stale_days):
             continue
-        comments = http_json(
-            f"{GITHUB_API}/repos/{repo}/issues/{issue['number']}/comments?per_page=100",
-            token=token,
+        today = now.strftime("%Y-%m-%d")
+        gh_add_comment(
+            repo,
+            token,
+            issue["number"],
+            (
+                f":warning: Sin actividad desde hace {stale_days} dias. "
+                f"Se cerrara automaticamente en {close_days} dias si nadie "
+                f"responde. Responde para conservarlo. [stale:{today}]"
+            ),
         )
-        warn_date = find_warn_date(comments)
-        if warn_date is None:
-            today = now.strftime("%Y-%m-%d")
-            gh_add_comment(
-                repo,
-                token,
-                issue["number"],
-                (
-                    f":warning: Sin actividad desde hace {stale_days} dias. "
-                    f"Se cerrara automaticamente en {close_days} dias si nadie "
-                    f"responde. Responde para conservarlo. [stale:{today}]"
-                ),
-            )
-            print(f"  issue #{issue['number']}: aviso de inactividad")
-            changed = True
-        elif now - warn_date.replace(tzinfo=timezone.utc) > timedelta(days=close_days):
-            gh_set_issue_state(repo, token, issue["number"], "close")
-            print(f"  issue #{issue['number']}: cerrado por inactividad")
-            changed = True
+        print(f"  issue #{issue['number']}: aviso de inactividad")
+        changed = True
     return changed
 
 
@@ -331,6 +366,11 @@ def parse_command(text):
     return action, int(number)
 
 
+def command_authorized(message, allowed_user_ids):
+    user_id = message.get("user")
+    return bool(user_id and user_id in allowed_user_ids)
+
+
 def load_checkpoint(path):
     try:
         with open(path, encoding="utf-8") as handle:
@@ -339,10 +379,20 @@ def load_checkpoint(path):
         return "0"
 
 
-def save_checkpoint(path, ts):
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump({"last_ts": ts}, handle, indent=2)
+def atomic_save_json(path, value):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    temporary = f"{path}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2)
         handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def save_checkpoint(path, ts):
+    atomic_save_json(path, {"last_ts": ts})
 
 
 def load_state(path):
@@ -358,9 +408,7 @@ def load_state(path):
 
 
 def save_state(path, state):
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2)
-        handle.write("\n")
+    atomic_save_json(path, state)
 
 
 def notify_issue_created(slack_token, channel_id, ts, issue):
@@ -383,7 +431,7 @@ def notify_issue_created(slack_token, channel_id, ts, issue):
 
 
 def apply_command(action, number, author, repo, token, slack_token, channel_id, ts):
-    state_label = "cerrado" if action == "close" else "reabierto"
+    state_label = "cerrado" if action in ("close", "closed") else "reabierto"
     try:
         gh_set_issue_state(repo, token, number, action)
     except Exception as error:
@@ -406,14 +454,14 @@ def sync_thread_replies(state, repo, github_token, slack_token, channel_id):
     for number, info in sorted(state["issues"].items(), key=lambda item: float(item[1]["ts"])):
         last = state["replies"].get(number, info["ts"])
         try:
-            replies = slack_get(
+            replies = slack_get_all(
                 "conversations.replies",
                 slack_token,
                 channel=info.get("channel", channel_id),
                 ts=info["ts"],
                 oldest=last,
                 limit=200,
-            ).get("messages", [])
+            )
         except Exception as error:
             print(f"  aviso: no se pudo leer el hilo del issue #{number}: {error}")
             continue
@@ -430,6 +478,7 @@ def sync_thread_replies(state, repo, github_token, slack_token, channel_id):
                     print(f"  hilo -> issue #{number}: comentario de {author}")
                 except Exception as error:
                     print(f"  aviso: no se pudo comentar en el issue #{number}: {error}")
+                    break
             last = max(last, ts, key=float)
             changed = True
         if replies:
@@ -442,10 +491,17 @@ def sync_issue_comments(state, repo, github_token, slack_token, channel_id):
     for number, info in sorted(state["issues"].items(), key=lambda item: float(item[1]["ts"])):
         last = state["comments"].get(number, 0)
         try:
-            comments = http_json(
-                f"{GITHUB_API}/repos/{repo}/issues/{number}/comments?sort=created&direction=asc&per_page=100",
-                token=github_token,
-            )
+            comments = []
+            page = 1
+            while True:
+                batch = http_json(
+                    f"{GITHUB_API}/repos/{repo}/issues/{number}/comments?sort=created&direction=asc&per_page=100&page={page}",
+                    token=github_token,
+                )
+                comments.extend(batch)
+                if len(batch) < 100:
+                    break
+                page += 1
         except Exception as error:
             print(f"  aviso: no se pudieron leer los comentarios del issue #{number}: {error}")
             continue
@@ -468,6 +524,7 @@ def sync_issue_comments(state, repo, github_token, slack_token, channel_id):
                 print(f"  issue #{number} -> hilo: comentario de {author}")
             except Exception as error:
                 print(f"  aviso: no se pudo avisar al hilo del issue #{number}: {error}")
+                break
             last = max(last, comment["id"])
             changed = True
         if comments:
@@ -506,7 +563,7 @@ def main():
 
     state = load_state(state_file)
     oldest = load_checkpoint(checkpoint_file)
-    history = slack_get(
+    history_messages = slack_get_all(
         "conversations.history",
         slack_token,
         channel=channel_id,
@@ -514,72 +571,99 @@ def main():
         inclusive=False,
         limit=200,
     )
-    messages = [
-        message for message in history.get("messages", []) if is_issue_worthy(message)
-    ]
+    messages = [message for message in history_messages if is_issue_worthy(message)]
     messages.sort(key=lambda message: float(message["ts"]))
     print(f"Mensajes nuevos candidatos: {len(messages)}")
 
     created = 0
     newest_ts = oldest
+    state_changed = False
+    checkpoint_blocked = False
     spam_counts = get_spam_counts(state)
+    allowed_user_ids = {user_id.strip() for user_id in os.environ.get("SLACK_COMMAND_USER_IDS", "").split(",") if user_id.strip()}
     for message in messages:
         ts = message["ts"]
         text = message["text"]
         command = parse_command(text)
+        processed = True
         if command:
-            action, number = command
-            author = resolve_author(slack_token, message.get("user"))
-            apply_command(action, number, author, repo, github_token, slack_token, channel_id, ts)
-        elif not matches_keywords(text, keywords):
-            print(f"- {ts}: omitido por filtro de palabras clave")
-        elif issue_exists(repo, github_token, ts):
-            print(f"- {ts}: ya tiene un issue, se omite")
-        else:
-            author = resolve_author(slack_token, message.get("user"))
-            similar = find_similar_issue(repo, github_token, make_title(text), similarity_threshold)
-            if similar:
-                print(
-                    f"- {ts}: similar al issue #{similar['number']} "
-                    f"({similar.get('title', '')!r}); se comenta en lugar de crear uno"
-                )
+            if not command_authorized(message, allowed_user_ids):
+                print(f"- {ts}: comando rechazado; remitente no autorizado")
                 try:
-                    gh_add_comment(
-                        repo,
-                        github_token,
-                        similar["number"],
-                        f"**{author} (Slack):**\n\n{quote_text(text)}\n\n"
-                        f"Mensaje repetido desde Slack. [slack-ts:{ts}]",
+                    slack_post(
+                        slack_token,
+                        channel_id,
+                        ":no_entry: No tienes permiso para ejecutar comandos de issues.",
+                        thread_ts=ts,
                     )
                 except Exception as error:
-                    print(f"  aviso: no se pudo comentar el duplicado: {error}")
+                    print(f"  aviso: no se pudo notificar el rechazo: {error}")
+                    processed = False
             else:
-                author_id = message.get("user") or "desconocido"
-                if not spam_allows(spam_counts, author_id, spam_limit):
-                    print(f"- {ts}: límite de {spam_limit} issues/hora para {author_id}")
+                action, number = command
+                author = resolve_author(slack_token, message.get("user"))
+                processed = apply_command(action, number, author, repo, github_token, slack_token, channel_id, ts)
+        elif not matches_keywords(text, keywords):
+            print(f"- {ts}: omitido por filtro de palabras clave")
+        else:
+            existing_issue = issue_exists(repo, github_token, ts)
+            if existing_issue:
+                if isinstance(existing_issue, dict):
+                    print(f"- {ts}: ya tiene un issue, se recupera estado #{existing_issue['number']}")
+                    state["issues"][str(existing_issue["number"])] = {"ts": ts, "channel": channel_id}
+                    state_changed = True
+                else:
+                    print(f"- {ts}: ya tiene un issue, se omite")
+            else:
+                author = resolve_author(slack_token, message.get("user"))
+                similar = find_similar_issue(repo, github_token, make_title(text), similarity_threshold)
+                if similar:
+                    print(
+                        f"- {ts}: similar al issue #{similar['number']} "
+                        f"({similar.get('title', '')!r}); se comenta en lugar de crear uno"
+                    )
                     try:
-                        slack_post(
-                            slack_token,
-                            channel_id,
-                            f":no_entry: Has alcanzado el límite de {spam_limit} reportes "
-                            f"por hora. Prueba de nuevo más tarde.",
-                            thread_ts=ts,
+                        gh_add_comment(
+                            repo,
+                            github_token,
+                            similar["number"],
+                            f"**{author} (Slack):**\n\n{quote_text(text)}\n\n"
+                            f"Mensaje repetido desde Slack. [slack-ts:{ts}]",
                         )
                     except Exception as error:
-                        print(f"  aviso: no se pudo avisar por Slack: {error}")
-                    newest_ts = ts
-                    continue
-                spam_counts[author_id] = spam_counts.get(author_id, 0) + 1
-                changed = True
-                title = make_title(text)
-                body = format_issue_body(message, author, channel_id, channel_name)
-                issue_labels = labels + [label for label in classify(text) if label not in labels]
-                ensure_labels(repo, github_token, issue_labels)
-                issue = create_issue(repo, github_token, title, body, issue_labels)
-                print(f"- {ts}: issue creado -> {issue.get('html_url')}")
-                created += 1
-                notify_issue_created(slack_token, channel_id, ts, issue)
-                state["issues"][str(issue.get("number"))] = {"ts": ts, "channel": channel_id}
+                        print(f"  aviso: no se pudo comentar el duplicado: {error}")
+                        processed = False
+                else:
+                    author_id = message.get("user") or "desconocido"
+                    if not spam_allows(spam_counts, author_id, spam_limit):
+                        print(f"- {ts}: límite de {spam_limit} issues/hora para {author_id}")
+                        try:
+                            slack_post(
+                                slack_token,
+                                channel_id,
+                                f":no_entry: Has alcanzado el límite de {spam_limit} reportes "
+                                f"por hora. Prueba de nuevo más tarde.",
+                                thread_ts=ts,
+                            )
+                        except Exception as error:
+                            print(f"  aviso: no se pudo avisar por Slack: {error}")
+                            processed = False
+                    else:
+                        spam_counts[author_id] = spam_counts.get(author_id, 0) + 1
+                        state_changed = True
+                        title = make_title(text)
+                        body = format_issue_body(message, author, channel_id, channel_name)
+                        issue_labels = labels + [label for label in classify(text) if label not in labels]
+                        ensure_labels(repo, github_token, issue_labels)
+                        issue = create_issue(repo, github_token, title, body, issue_labels)
+                        print(f"- {ts}: issue creado -> {issue.get('html_url')}")
+                        created += 1
+                        notify_issue_created(slack_token, channel_id, ts, issue)
+                        state["issues"][str(issue.get("number"))] = {"ts": ts, "channel": channel_id}
+                        state_changed = True
+        if not processed:
+            checkpoint_blocked = True
+            break
         newest_ts = ts
 
     changed = sync_thread_replies(state, repo, github_token, slack_token, channel_id)
@@ -588,11 +672,13 @@ def main():
     if stale_days > 0:
         changed = manage_stale(repo, github_token, stale_days, stale_close_days) or changed
 
-    if newest_ts != oldest:
+    # Persist the mapping and spam counters before advancing the cursor. If either
+    # write fails, a later run can rediscover created issues by their Slack marker.
+    if created or changed or state_changed:
+        save_state(state_file, state)
+    if newest_ts != oldest and not checkpoint_blocked:
         save_checkpoint(checkpoint_file, newest_ts)
         print(f"Checkpoint actualizado a {newest_ts}")
-    if created or changed:
-        save_state(state_file, state)
     print(f"Issues creados: {created}")
     return 0
 

@@ -40,10 +40,9 @@ class DigestMainTests(unittest.TestCase):
             self.assertEqual(gd.main(), 0)
 
     def test_posts_digest(self):
-        search_results = [
-            ([{"number": 1, "title": "abc", "labels": []}], 6),
-            ([{"number": 2, "title": "def", "labels": []}], 2),
-            ([], 5),
+        issues = [
+            {"number": 1, "title": "abc", "state": "open", "created_at": "2026-12-13T00:00:00Z", "closed_at": None, "labels": []},
+            {"number": 2, "title": "def", "state": "closed", "created_at": "2026-12-01T00:00:00Z", "closed_at": "2026-12-13T00:00:00Z", "labels": []},
         ]
         with mock.patch.dict(
             os.environ,
@@ -55,14 +54,16 @@ class DigestMainTests(unittest.TestCase):
             },
         ):
             with mock.patch.object(
-                gd, "search_issues", side_effect=search_results
-            ) as search, mock.patch.object(gd, "slack_post", return_value={}) as post:
+                gd, "fetch_all_issues", return_value=issues
+            ) as fetch, mock.patch.object(gd, "slack_post", return_value={}) as post:
                 code = gd.main()
         self.assertEqual(code, 0)
-        self.assertEqual(search.call_count, 3)
+        fetch.assert_called_once_with("o/r", "g")
         args = post.call_args[0]
         self.assertEqual(args[1], "C1")
         self.assertIn("Resumen de issues", args[2])
+        self.assertIn("Abiertos en el periodo:* 1", args[2])
+        self.assertIn("Cerrados en el periodo:* 1", args[2])
 
 
 class HealthcheckTests(unittest.TestCase):

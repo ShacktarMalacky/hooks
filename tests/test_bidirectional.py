@@ -163,7 +163,7 @@ class FullFlowBidirectionalTests(unittest.TestCase):
         for path in (checkpoint, threads):
             if os.path.exists(path):
                 os.remove(path)
-        env = dict(BASE_ENV, CHECKPOINT_FILE=checkpoint, THREADS_FILE=threads)
+        env = dict(BASE_ENV, CHECKPOINT_FILE=checkpoint, THREADS_FILE=threads, SLACK_COMMAND_USER_IDS="U1")
         messages = {
             "ok": True,
             "messages": [

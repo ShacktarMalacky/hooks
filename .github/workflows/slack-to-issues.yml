@@ -28,6 +28,7 @@ jobs:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: C0AV06CL03G
           SLACK_CHANNEL_NAME: general
+          SLACK_COMMAND_USER_IDS: ${{ vars.SLACK_COMMAND_USER_IDS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHECKPOINT_FILE: .slack-state/checkpoint.json
           ISSUE_LABELS: slack
@@ -38,7 +39,7 @@ jobs:
           git config user.name "slack-to-issues[bot]"
           git config user.email "actions@users.noreply.github.com"
           if [ -n "$(git status --porcelain .slack-state)" ]; then
-            git add .slack-state/checkpoint.json
+            git add -A .slack-state
             git commit -m "chore(slack): update checkpoint $(date -u +%FT%TZ)"
             git push
           fi

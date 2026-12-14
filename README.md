@@ -19,6 +19,9 @@ mensaje en este repositorio, etiquetado con `slack`.
   comentarios del bot se filtran en ambas direcciones para evitar bucles.
 - **Comandos desde Slack**: un mensaje con `cierra #12` cierra ese issue y `reabre #12`
   lo reabre (también valen `close`/`reopen`), confirmando el resultado en el hilo.
+  Por seguridad, se ignoran salvo que el usuario esté incluido en la variable de repo
+  `SLACK_COMMAND_USER_IDS` (IDs de Slack separados por comas); vacía, los comandos
+  quedan desactivados. Los mensajes ordinarios del canal siguen procesándose.
 - **Anti-duplicados por similitud**: si el mensaje se parece (>80% por defecto,
   `DEDUP_THRESHOLD`) al título de un issue abierto, se comenta en ese issue en
   lugar de crear uno nuevo.
@@ -30,8 +33,11 @@ mensaje en este repositorio, etiquetado con `slack`.
 - Deduplica tres veces: ventana del checkpoint, marcador oculto
   `[slack-ts:<ts>]` buscado contra los issues existentes, y el checkpoint solo
   se avanza cuando los mensajes ya se procesaron.
-- El checkpoint se comete únicamente cuando hubo mensajes nuevos, así el
-  historial del repo no se llena de commits vacíos.
+- El checkpoint y el estado de sincronización de hilos se escriben de forma
+  atómica y se cometen juntos únicamente cuando cambian; si falla el guardado,
+  el reintento recupera los issues por su marcador antes de avanzar el cursor.
+- El historial de Slack, las respuestas de hilos, los comentarios de GitHub y
+  las listas de issues se recorren página por página.
 - Si `KEYWORDS` está definido (separado por comas), solo los mensajes que
   contengan todas las palabras crean issues.
 
@@ -49,7 +55,10 @@ mensaje en este repositorio, etiquetado con `slack`.
    gh secret set SLACK_BOT_TOKEN --repo ShacktarMalacky/hooks
    ```
 
-5. Ejecuta el workflow manualmente para probar: pestaña *Actions* →
+5. (Opcional) Si quieres habilitar comandos de cierre/reapertura, crea la variable
+   del repositorio `SLACK_COMMAND_USER_IDS` con los IDs de Slack autorizados
+   (p. ej. `U012ABCDEF,U045GHIJKL`). Sin esa variable, nadie puede ejecutar comandos.
+6. Ejecuta el workflow manualmente para probar: pestaña *Actions* →
    *Slack to GitHub issues* → *Run workflow*.
 
 Mientras el secret no exista, el workflow termina sin error ni efecto.
@@ -107,7 +116,10 @@ es gratuito).
 - Una fila nueva con estado "Reportar" se convierte en un issue (etiqueta
   `notion`), con un marcador oculto `[notion-row:<id>]` para deduplicar.
 - La fila pasa a estado "En GitHub" y guarda la URL del issue en su propiedad
-  `Issue`, lo que además evita recrearlo nunca.
+  `Issue`, lo que además evita recrearlo nunca. Si la creación del issue tuvo éxito
+  pero falló la actualización de Notion, el reintento encuentra el marcador y repara
+  el enlace y el estado sin crear un duplicado.
+- Antes de crear issues, el flujo comprueba y crea las etiquetas configuradas que falten.
 - Cuando el issue se cierra en GitHub, la fila pasa a estado "Hecho" en la
   siguiente ejecución.
 

@@ -97,7 +97,8 @@ class ManageStaleTests(unittest.TestCase):
 
     def test_recent_issue_untouched(self):
         issue = self.make_issue(5, "2026-02-25T00:00:00Z")
-        with mock.patch.object(s2i, "fetch_open_issues", return_value=[issue]):
+        with mock.patch.object(s2i, "fetch_open_issues", return_value=[issue]), \
+                mock.patch.object(s2i, "http_json", return_value=[]):
             changed = s2i.manage_stale("o/r", "t", 30, 7, now=self.NOW)
         self.assertFalse(changed)
 
@@ -124,7 +125,7 @@ class ManageStaleTests(unittest.TestCase):
                 mock.patch.object(s2i, "gh_set_issue_state", return_value={}) as close:
             changed = s2i.manage_stale("o/r", "t", 30, 7, now=self.NOW)
         self.assertTrue(changed)
-        close.assert_called_once_with("o/r", "t", 5, "close")
+        close.assert_called_once_with("o/r", "t", 5, "closed")
         comment.assert_not_called()
 
     def test_recent_warning_not_closed(self):

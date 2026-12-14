@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Post a weekly digest of repository issues to a Slack channel.
 
-Queries issues created and closed in the last 7 days via the GitHub search
-API and posts a compact summary with the Slack bot token. All free: GitHub
+Queries every issue page to calculate exact created/closed counts and label
+activity for the selected period, then posts a compact Slack summary. All free: GitHub
 Actions on a public repo are unlimited and Slack messages cost nothing.
 """
 
@@ -10,7 +10,6 @@ import json
 import os
 import sys
 import urllib.error
-import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -39,10 +38,19 @@ def http_json(url, method="GET", token=None, body=None, headers=None):
         raise RuntimeError(f"HTTP {error.code} calling {url}: {detail}") from error
 
 
-def search_issues(repo, token, query_suffix):
-    query = urllib.parse.quote(f"repo:{repo} is:issue {query_suffix}")
-    result = http_json(f"{GITHUB_API}/search/issues?q={query}&per_page=100", token=token)
-    return result.get("items", []), result.get("total_count", 0)
+def fetch_all_issues(repo, token):
+    """Fetch every issue page (excluding pull requests) without Search API's 1k cap."""
+    issues = []
+    page = 1
+    while True:
+        batch = http_json(
+            f"{GITHUB_API}/repos/{repo}/issues?state=all&per_page=100&page={page}",
+            token=token,
+        )
+        issues.extend(issue for issue in batch if not issue.get("pull_request"))
+        if len(batch) < 100:
+            return issues
+        page += 1
 
 
 def slack_post(token, channel, text):
@@ -57,19 +65,21 @@ def slack_post(token, channel, text):
     return result
 
 
-def build_digest(created, closed, total_open, window_label):
+def build_digest(created, closed, total_open, window_label, created_total=None, closed_total=None):
+    created_total = len(created) if created_total is None else created_total
+    closed_total = len(closed) if closed_total is None else closed_total
     lines = [f"*Resumen de issues* ({window_label})", ""]
-    lines.append(f":inbox_tray: *Abiertos en el periodo:* {len(created)}")
+    lines.append(f":inbox_tray: *Abiertos en el periodo:* {created_total}")
     for issue in created[:MAX_LISTED]:
         lines.append(f"  • #{issue['number']} — {issue['title']}")
-    if len(created) > MAX_LISTED:
-        lines.append(f"  • … y {len(created) - MAX_LISTED} más")
+    if created_total > MAX_LISTED:
+        lines.append(f"  • … y {created_total - MAX_LISTED} más")
     lines.append("")
-    lines.append(f":outbox_tray: *Cerrados en el periodo:* {len(closed)}")
+    lines.append(f":outbox_tray: *Cerrados en el periodo:* {closed_total}")
     for issue in closed[:MAX_LISTED]:
         lines.append(f"  • #{issue['number']} — {issue['title']}")
-    if len(closed) > MAX_LISTED:
-        lines.append(f"  • … y {len(closed) - MAX_LISTED} más")
+    if closed_total > MAX_LISTED:
+        lines.append(f"  • … y {closed_total - MAX_LISTED} más")
 
     label_counts = Counter()
     for issue in created + closed:
@@ -99,11 +109,21 @@ def main():
     since = (datetime.now(timezone.utc) - timedelta(days=window_days)).strftime("%Y-%m-%d")
     window_label = f"últimos {window_days} días"
 
-    created, _ = search_issues(repo, github_token, f"is:open created:>={since}")
-    closed, _ = search_issues(repo, github_token, f"closed:>={since}")
-    _, total_open = search_issues(repo, github_token, "is:open")
+    issues = fetch_all_issues(repo, github_token)
+    created = [
+        issue for issue in issues
+        if issue.get("state") == "open" and issue.get("created_at", "")[:10] >= since
+    ]
+    closed = [
+        issue for issue in issues
+        if issue.get("state") == "closed" and issue.get("closed_at", "")[:10] >= since
+    ]
+    total_open = sum(issue.get("state") == "open" for issue in issues)
 
-    message = build_digest(created, closed, total_open, window_label)
+    message = build_digest(
+        created, closed, total_open, window_label,
+        created_total=len(created), closed_total=len(closed),
+    )
     slack_post(slack_token, channel_id, message)
     print("Digest publicado en Slack.")
     return 0
