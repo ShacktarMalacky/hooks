@@ -100,7 +100,10 @@ def property_status_value(properties, prop_name):
 def set_property_status(properties, prop_name, value):
     prop = properties.get(prop_name)
     if not prop or prop.get("type") not in ("select", "status"):
-        return {"properties": {prop_name: {"select": {"name": value}}}}
+        raise RuntimeError(
+            f"La propiedad '{prop_name}' no existe o no es de tipo select/status; "
+            "no se modificó la fila de Notion."
+        )
     prop_type = prop["type"]
     return {"properties": {prop_name: {prop_type: {"name": value}}}}
 
@@ -226,9 +229,19 @@ def main():
         print(f"  fila {page_id}: issue creado -> {issue_url_new}")
         created += 1
         patch = set_property_status(properties, status_prop, status_triage)
-        patch["properties"][issue_prop] = {
-            "rich_text": [{"text": {"content": issue_url_new}}]
-        }
+        issue_property = properties.get(issue_prop)
+        if not issue_property or issue_property.get("type") not in ("rich_text", "url"):
+            raise RuntimeError(
+                f"La propiedad '{issue_prop}' no existe o no es de tipo rich_text/url. "
+                f"El issue ya se creó: {issue_url_new}. Corrige Notion y registra ese enlace "
+                "en la fila antes de volver a ejecutar el flujo."
+            )
+        if issue_property.get("type") == "url":
+            patch["properties"][issue_prop] = {"url": issue_url_new}
+        else:
+            patch["properties"][issue_prop] = {
+                "rich_text": [{"text": {"content": issue_url_new}}]
+            }
         notion_request(f"pages/{page_id}", notion_token, method="PATCH", body=patch)
 
     print(f"Issues creados: {created}; filas actualizadas: {updated}")
