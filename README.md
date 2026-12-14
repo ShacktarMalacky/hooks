@@ -116,13 +116,13 @@ es gratuito).
 1. Crea un token de Notion interno: https://www.notion.so/profile/integrations
    (Crear integración → copiar el *Internal Integration Secret*).
 2. En la base de datos de Notion: `···` → *Connections* → conectar tu integración.
-3. Guarda el token como secret del repo: `gh s set NOTION_TOKEN -R ShacktarMalacky/hooks`
+3. Guarda el token como secret del repo: `gh secret set NOTION_TOKEN --repo ShacktarMalacky/hooks`
    (o *Settings → Secrets and variables → Actions*).
 4. Crea una base de datos titulada **Bugs** con una propiedad de estado
    "Estado" y una de texto "Issue".
 5. Ejecuta el workflow manualmente para probar.
 
-Mientras no exista el secret, el workflow termina sin error ni efecto.
+Mientras no exista el secret, el workflow termina sin hacer cambios. Los workflows programados solo podrán sincronizar datos de Slack o Notion después de configurar y probar los secrets requeridos.
 
 ### Configuración (en el workflow)
 
