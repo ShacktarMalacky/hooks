@@ -146,6 +146,10 @@ Mientras no exista el secret, el workflow termina sin hacer cambios. Los workflo
 | `NOTION_ISSUE_PROP` | `Issue` |
 | `ISSUE_LABELS` | `notion` |
 
+## CI
+
+GitHub Actions valida la sintaxis de `scripts/` y `tests/` y ejecuta la suite `unittest` en cada push/PR a `master`. Esta prueba no requiere tokens de Slack, Notion ni GitHub.
+
 ## Desarrollo
 
 ```bash
